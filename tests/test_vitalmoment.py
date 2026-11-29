@@ -16,6 +16,7 @@ def obs(t, blood=8.0, hand=False, cloth=False, conf=0.9, wound=True):
 class FakeTracker:
     def get_hand_landmarks(self, frame):
         return []
+
     def close(self):
         pass
 
@@ -89,9 +90,6 @@ class TestRules(unittest.TestCase):
         self.assertEqual(d["rule_fired"], "R-100")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class TestEndToEnd(unittest.TestCase):
     def test_adaptive_sequence(self):
         b = StateBuilder(tracker=FakeTracker(), expected_hz=2)
@@ -103,3 +101,7 @@ class TestEndToEnd(unittest.TestCase):
             seen.append(e.evaluate(facts, t)["rule_fired"])
         self.assertIn("R-85", seen)
         self.assertIn("R-97", seen)
+
+
+if __name__ == "__main__":
+    unittest.main()

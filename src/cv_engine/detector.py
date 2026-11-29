@@ -18,8 +18,6 @@ class DetectorConfig:
     threshold_set: str = "v3_skin_guard"
     min_red_pixels: int = 250
     wound_presence_pct: float = 0.75
-    severe_blood_pct: float = 4.0
-    blood_detected_pct: float = 1.5
     blue_hue_low: int = 90
     blue_hue_high: int = 140
 
@@ -44,6 +42,11 @@ class HSVBleedingDetector:
         self._consecutive_misses: int = 0
         # --- Temporal smoothing state ---
         self._smooth_bbox: Optional[List[float]] = None  # [x, y, w, h] as floats
+        # --- Pre-allocated kernels and bounds ---
+        self._open_kernel = np.ones((3, 3), np.uint8)
+        self._close_kernel = np.ones((7, 7), np.uint8)
+        self._blue_low = np.array([self.config.blue_hue_low, 80, 40], dtype=np.uint8)
+        self._blue_high = np.array([self.config.blue_hue_high, 255, 255], dtype=np.uint8)
 
     def _compute_roi(self, frame_h: int, frame_w: int) -> Optional[Tuple[int, int, int, int]]:
         """Return (x, y, w, h) of the ROI to search, or None for full-frame."""
@@ -72,19 +75,6 @@ class HSVBleedingDetector:
             self._smooth_bbox = [alpha * r + (1 - alpha) * s for r, s in zip(raw, self._smooth_bbox)]
         return tuple(int(round(v)) for v in self._smooth_bbox)  # type: ignore[return-value]
 
-    @staticmethod
-    def _largest_component(mask: np.ndarray) -> Tuple[np.ndarray, float, Optional[Tuple[int, int, int, int]]]:
-        cleaned = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-        contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return cleaned, 0.0, None
-        contour = max(contours, key=cv2.contourArea)
-        area = float(cv2.contourArea(contour))
-        if area < 1:
-            return cleaned, 0.0, None
-        return cleaned, area, cv2.boundingRect(contour)
-
     def detect(self, frame: np.ndarray) -> Dict[str, Any]:
         if frame is None or frame.ndim != 3:
             raise ValueError("frame must be a BGR image with shape (H, W, 3)")
@@ -106,13 +96,17 @@ class HSVBleedingDetector:
         total_pixels = float(h * w)
         hsv = cv2.cvtColor(search_frame, cv2.COLOR_BGR2HSV)
         ycrcb = cv2.cvtColor(search_frame, cv2.COLOR_BGR2YCrCb)
-        b_ch, g_ch, r_ch = cv2.split(search_frame)
-        rf, gf, bf = r_ch.astype(np.float32), g_ch.astype(np.float32), b_ch.astype(np.float32)
+        bf = search_frame[:, :, 0].astype(np.float32)
+        gf = search_frame[:, :, 1].astype(np.float32)
+        rf = search_frame[:, :, 2].astype(np.float32)
 
         # A plain HSV red threshold is too permissive for skin. In particular, normal
         # warm skin can fall inside H=0..12 and produce enormous false wound regions.
         # Keep HSV as the first gate, then require red dominance and local contrast.
-        red_hue = (hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168)
+        h_ch = hsv[:, :, 0]
+        s_ch = hsv[:, :, 1]
+        v_ch = hsv[:, :, 2]
+        red_hue = (h_ch <= 12) | (h_ch >= 168)
         red_excess = rf - ((gf + bf) * 0.5)
         red_minus_green = rf - gf
         red_minus_blue = rf - bf
@@ -121,8 +115,8 @@ class HSVBleedingDetector:
         # --- Tighter thresholds to reduce false positives from skin ---------------
         broad_red = (
             red_hue
-            & (hsv[:, :, 1] >= 70)
-            & (hsv[:, :, 2] >= 40)
+            & (s_ch >= 70)
+            & (v_ch >= 40)
             & (red_minus_green >= 40)   # balanced: rejects skin, keeps blood
             & (red_minus_blue >= 48)    # balanced: rejects skin, keeps blood
             & (red_excess >= 58)        # balanced: rejects skin, keeps blood
@@ -131,15 +125,16 @@ class HSVBleedingDetector:
         # Approximate skin mask. It is NOT used to blanket-reject blood, because fresh
         # blood on skin can share some skin chroma. It is used only when a red component
         # is diffuse and skin-like rather than locally distinct.
+        cr_ch = ycrcb[:, :, 1]
+        cb_ch = ycrcb[:, :, 2]
         skin = (
-            (ycrcb[:, :, 1] >= 135) & (ycrcb[:, :, 1] <= 180)
-            & (ycrcb[:, :, 2] >= 85) & (ycrcb[:, :, 2] <= 135)
+            (cr_ch >= 135) & (cr_ch <= 180)
+            & (cb_ch >= 85) & (cb_ch <= 135)
         )
 
-        candidate = broad_red & (local_red_excess >= 5)
-        candidate = candidate.astype(np.uint8) * 255
-        candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        candidate = ((broad_red & (local_red_excess >= 5)).view(np.uint8)) * 255
+        candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, self._open_kernel)
+        candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, self._close_kernel)
 
         # --- Minimum contour area: ignore noise below 0.05% of search region -----
         min_contour_area = max(float(self.config.min_red_pixels), total_pixels * 0.0005)
@@ -148,20 +143,23 @@ class HSVBleedingDetector:
         # compact, strongly red/local-contrast regions remain eligible.
         contours, _ = cv2.findContours(candidate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         best = None
+        best_contour = None
         best_score = -1.0
-        accepted_mask = np.zeros_like(candidate)
         for contour in contours:
             area = float(cv2.contourArea(contour))
             if area < min_contour_area:
                 continue
             x, y, bw, bh = cv2.boundingRect(contour)
-            comp = np.zeros_like(candidate)
-            cv2.drawContours(comp, [contour], -1, 255, -1)
+            # Evaluate on tight bounding-box slice instead of full-frame allocation.
+            comp = np.zeros((bh, bw), dtype=np.uint8)
+            cv2.drawContours(comp, [contour], -1, 255, -1, offset=(-x, -y))
             pix = comp > 0
-            skin_fraction = float(np.count_nonzero(skin & pix)) / max(1, int(np.count_nonzero(pix)))
-            mean_excess = float(np.mean(red_excess[pix]))
-            mean_local = float(np.mean(local_red_excess[pix]))
-            mean_sat = float(np.mean(hsv[:, :, 1][pix]))
+            pix_count = max(1, int(np.count_nonzero(pix)))
+            skin_roi = skin[y:y + bh, x:x + bw]
+            skin_fraction = float(np.count_nonzero(skin_roi & pix)) / pix_count
+            mean_excess = float(np.mean(red_excess[y:y + bh, x:x + bw][pix]))
+            mean_local = float(np.mean(local_red_excess[y:y + bh, x:x + bw][pix]))
+            mean_sat = float(np.mean(s_ch[y:y + bh, x:x + bw][pix]))
             area_pct = area / total_pixels * 100.0
 
             # Normal skin tends to be broad, low-local-contrast and skin-dominant.
@@ -189,18 +187,14 @@ class HSVBleedingDetector:
             if score > best_score:
                 best_score = score
                 best = (x, y, bw, bh, area, mean_excess, mean_local, skin_fraction, strong_blood)
+                best_contour = contour
 
-        if best is not None:
+        if best is not None and best_contour is not None:
             x, y, bw, bh, area, mean_excess, mean_local, skin_fraction, strong_blood = best
             # Only expose the winning component as the blood mask. This prevents unrelated
             # red facial/background pixels from inflating blood_pixels_pct.
-            contour_mask = np.zeros_like(candidate)
-            contours2, _ = cv2.findContours(candidate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in contours2:
-                if cv2.boundingRect(c) == (x, y, bw, bh) and abs(cv2.contourArea(c) - area) < max(2.0, area * 0.02):
-                    cv2.drawContours(contour_mask, [c], -1, 255, -1)
-                    break
-            blood_mask = contour_mask
+            blood_mask = np.zeros_like(candidate)
+            cv2.drawContours(blood_mask, [best_contour], -1, 255, -1)
 
             # --- Translate bbox back to full-frame coordinates --------------------
             abs_x = x + roi_offset[0]
@@ -216,11 +210,12 @@ class HSVBleedingDetector:
             if skin_fraction > 0.70 and not strong_blood:
                 confidence *= 0.65
 
-            # --- Update ROI lock-on state -----------------------------------------
-            self._last_bbox = blood_bbox
-            self._consecutive_misses = 0
+            # --- Update ROI lock-on state only when a real wound is present ------
+            if blood_area >= self.config.min_red_pixels and (area / full_total_pixels * 100.0) >= self.config.wound_presence_pct and confidence >= 0.45:
+                self._last_bbox = blood_bbox
+                self._consecutive_misses = 0
         else:
-            blood_mask = accepted_mask
+            blood_mask = np.zeros((0, 0), dtype=np.uint8)
             blood_bbox = None
             blood_area = 0.0
             confidence = 0.20
@@ -234,7 +229,7 @@ class HSVBleedingDetector:
                 self._consecutive_misses = 0
 
         # blood_pct relative to the *full frame* for consistent thresholding
-        blood_pct = (float(cv2.countNonZero(blood_mask)) / full_total_pixels) * 100.0
+        blood_pct = (float(cv2.countNonZero(blood_mask)) / full_total_pixels) * 100.0 if blood_mask.size else 0.0
         wound_present = bool(
             blood_bbox
             and blood_area >= self.config.min_red_pixels
@@ -242,21 +237,24 @@ class HSVBleedingDetector:
             and confidence >= 0.45
         )
 
-        # Blue/green staged cloth. We measure overlap against the selected wound box.
-        blue_mask = cv2.inRange(
-            hsv,
-            np.array([self.config.blue_hue_low, 80, 40]),
-            np.array([self.config.blue_hue_high, 255, 255]),
-        )
+        # Blue/green staged cloth. We measure overlap against the selected wound box,
+        # or against _last_bbox if the cloth completely occluded the red wound.
+        blue_mask = cv2.inRange(hsv, self._blue_low, self._blue_high)
         cloth_overlap_pct = 0.0
-        if blood_bbox:
-            bx, by, bbw, bbh = blood_bbox
+        check_bbox = blood_bbox or self._last_bbox
+        if check_bbox:
+            bx, by, bbw, bbh = check_bbox
             # Translate back to search-frame coordinates for the overlap check
             local_bx = bx - roi_offset[0]
             local_by = by - roi_offset[1]
             roi = blue_mask[max(0, local_by):min(h, local_by + bbh), max(0, local_bx):min(w, local_bx + bbw)]
             if roi.size:
                 cloth_overlap_pct = float(cv2.countNonZero(roi)) / float(roi.size) * 100.0
+            if blood_bbox is None and cloth_overlap_pct > 40.0:
+                blood_bbox = self._last_bbox
+                wound_present = True
+                confidence = 0.75
+                self._consecutive_misses = 0
 
         return {
             "detector_id": self.config.detector_id,
