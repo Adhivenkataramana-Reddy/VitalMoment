@@ -1,0 +1,87 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Base styles */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  color: #172B4D;
+  background-color: #F5F8FC;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #F5F8FC;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #A3B7CF;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7593B7;
+}
+
+/* Focus styles */
+*:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+}
+
+/* Utility classes */
+@layer components {
+  .btn-primary {
+    @apply inline-flex items-center justify-center px-6 py-3 bg-brand-blue text-white font-semibold rounded-lg
+           hover:bg-blue-700 transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-brand-blue
+           focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center px-6 py-3 border-2 border-navy text-navy font-semibold
+           rounded-lg hover:bg-navy hover:text-white transition-colors duration-200;
+  }
+
+  .btn-outline {
+    @apply inline-flex items-center justify-center px-6 py-3 border border-gray-300 text-content-primary
+           font-medium rounded-lg hover:border-brand-blue hover:text-brand-blue transition-colors duration-200;
+  }
+
+  .btn-teal {
+    @apply inline-flex items-center justify-center px-6 py-3 bg-brand-teal text-white font-semibold rounded-lg
+           hover:bg-teal-600 transition-colors duration-200;
+  }
+
+  .card {
+    @apply bg-white rounded-xl shadow-sm border border-gray-100 p-6;
+  }
+
+  .input-field {
+    @apply w-full px-4 py-3 border border-gray-300 rounded-lg text-content-primary placeholder-content-secondary
+           focus:outline-none focus:ring-2 focus:ring-brand-blue focus:border-transparent transition-all duration-200;
+  }
+
+  .section-title {
+    @apply text-3xl md:text-4xl font-bold text-navy;
+  }
+
+  .section-subtitle {
+    @apply text-lg text-content-secondary max-w-2xl mx-auto;
+  }
+}
